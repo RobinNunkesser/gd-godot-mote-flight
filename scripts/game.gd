@@ -1,6 +1,8 @@
 extends Node3D
 ## MOTE FLIGHT -- meditative flight prototype using the parametric particle bird
 ## from Claude Fable 5.2's MOTE + audio/AV score from pypi-agentic-asset-pipeline.
+## Supports Keyboard (WASD/Arrows + Space), Touch/Mouse (tap/drag to steer, double-tap to flap),
+## and Gamepad (Left Stick + A/RB).
 
 const BirdScript := preload("res://scripts/bird.gd")
 const ScoreScript := preload("res://scripts/score.gd")
@@ -12,6 +14,8 @@ var camera: Camera3D
 var ocean: MeshInstance3D
 var ocean_mat: ShaderMaterial
 var sky_mat: ShaderMaterial
+var dust_mat: ShaderMaterial
+var post_mat: ShaderMaterial
 var music: AudioStreamPlayer
 var chime_player: AudioStreamPlayer
 var score: RefCounted
@@ -19,16 +23,23 @@ var score: RefCounted
 var rings: Array[Dictionary] = []
 var ring_mat_active: ShaderMaterial
 var ring_mat_passed: ShaderMaterial
-var next_ring_idx := 0
 var rings_passed := 0
 
-var vel := Vector3(0.0, 0.0, -18.0)
 var yaw := 0.0
 var pitch := 0.0
 var bank := 0.0
 var speed := 18.0
+var vert_vel := 0.0
 var boost := 0.0
 var sim_time := 0.0
+
+# Pointer / Touch steering state
+var _pointer_active := false
+var _pointer_steer := Vector2.ZERO
+var _pointer_hold := 0.0
+var _last_tap_time := -10.0
+var _touch_flap_timer := 0.0
+var _touches: Dictionary = {}
 
 var hud_layer: CanvasLayer
 var hud_label: Label
@@ -42,8 +53,10 @@ var _shot_times := PackedFloat32Array()
 func _ready() -> void:
 	_build_environment()
 	_build_ocean()
+	_build_dust()
 	_build_bird()
 	_build_rings()
+	_build_post()
 	_build_audio()
 	_build_hud()
 	_parse_args()
@@ -61,10 +74,10 @@ func _build_environment() -> void:
 	env.background_mode = Environment.BG_SKY
 	env.sky = sky
 	env.tonemap_mode = Environment.TONE_MAPPER_ACES
-	env.tonemap_white = 4.0
+	env.tonemap_white = 4.5
 	env.glow_enabled = true
-	env.glow_intensity = 0.45
-	env.glow_hdr_threshold = 0.9
+	env.glow_intensity = 0.35
+	env.glow_hdr_threshold = 0.95
 	env.glow_blend_mode = Environment.GLOW_BLEND_MODE_ADDITIVE
 
 	var we := WorldEnvironment.new()
@@ -94,29 +107,52 @@ func _build_ocean() -> void:
 	add_child(ocean)
 
 
+func _build_dust() -> void:
+	var quad := QuadMesh.new()
+	quad.size = Vector2(2.0, 2.0)
+	var mm := MultiMesh.new()
+	mm.transform_format = MultiMesh.TRANSFORM_3D
+	mm.mesh = quad
+	mm.instance_count = 8192
+	mm.custom_aabb = AABB(Vector3(-500, -500, -500), Vector3(1000, 1000, 1000))
+
+	dust_mat = ShaderMaterial.new()
+	dust_mat.shader = load("res://shaders/dust.gdshader")
+	var inst := MultiMeshInstance3D.new()
+	inst.name = "Dust"
+	inst.multimesh = mm
+	inst.material_override = dust_mat
+	inst.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	inst.extra_cull_margin = 16384.0
+	inst.ignore_occlusion_culling = true
+	add_child(inst)
+
+
 func _build_bird() -> void:
 	bird = BirdScript.new()
 	bird.shader_path = "res://shaders/bird.gdshader"
-	bird.particle_count = 32768
-	bird.exposure = 1.6
-	bird.point_px = 2.2
+	bird.particle_count = 65536
+	bird.flap_speed = 2.6
+	bird.gliding = false
+	bird.exposure = 1.45
+	bird.point_px = 1.35
 	bird.aperture = 6.0
 	bird.position = Vector3(0.0, 10.0, 0.0)
-	bird.scale = Vector3.ONE * 0.75
+	bird.scale = Vector3.ONE * 0.72
 	add_child(bird)
 
 
 func _build_rings() -> void:
 	var torus := TorusMesh.new()
 	torus.inner_radius = 4.4
-	torus.outer_radius = 4.85
+	torus.outer_radius = 4.78
 	torus.rings = 32
 	torus.ring_segments = 16
 
 	ring_mat_active = ShaderMaterial.new()
 	ring_mat_active.shader = load("res://shaders/ring.gdshader")
 	ring_mat_active.set_shader_parameter("ring_color", Vector3(0.45, 0.88, 1.0))
-	ring_mat_active.set_shader_parameter("u_glow", 1.25)
+	ring_mat_active.set_shader_parameter("u_glow", 1.1)
 
 	ring_mat_passed = ShaderMaterial.new()
 	ring_mat_passed.shader = load("res://shaders/ring.gdshader")
@@ -132,6 +168,19 @@ func _build_rings() -> void:
 		inst.rotation = Vector3(PI * 0.5, _ring_yaw(i), 0.0)
 		add_child(inst)
 		rings.append({"node": inst, "index": i, "passed": false})
+
+
+func _build_post() -> void:
+	var layer := CanvasLayer.new()
+	layer.layer = 1
+	add_child(layer)
+	var rect := ColorRect.new()
+	rect.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	post_mat = ShaderMaterial.new()
+	post_mat.shader = load("res://shaders/post.gdshader")
+	rect.material = post_mat
+	layer.add_child(rect)
 
 
 func _ring_pos(idx: int) -> Vector3:
@@ -174,6 +223,7 @@ func _build_audio() -> void:
 
 func _build_hud() -> void:
 	hud_layer = CanvasLayer.new()
+	hud_layer.layer = 2
 	add_child(hud_layer)
 	hud_label = Label.new()
 	hud_label.position = Vector2(20, 18)
@@ -193,7 +243,8 @@ func _process(delta: float) -> void:
 	_update_hud()
 
 
-func _step_flight(dt: float) -> void:
+func _read_inputs(dt: float) -> Dictionary:
+	# 1. Keyboard
 	var turn_in := Input.get_axis("ui_right", "ui_left")
 	if Input.is_key_pressed(KEY_A):
 		turn_in += 1.0
@@ -206,38 +257,77 @@ func _step_flight(dt: float) -> void:
 	if Input.is_key_pressed(KEY_S):
 		pitch_in -= 1.0
 
-	var flapping := Input.is_key_pressed(KEY_SPACE)
-	bird.set_gliding(not flapping)
+	# 2. Gamepad (Left Stick + A / RB)
+	if Input.get_connected_joypads().size() > 0:
+		var jx := Input.get_joy_axis(0, JOY_AXIS_LEFT_X)
+		var jy := Input.get_joy_axis(0, JOY_AXIS_LEFT_Y)
+		if absf(jx) > 0.15:
+			turn_in -= jx
+		if absf(jy) > 0.15:
+			pitch_in -= jy
 
-	yaw += turn_in * 1.35 * dt
-	pitch = clampf(lerpf(pitch, pitch_in * 0.55, dt * 3.0), -0.65, 0.65)
-	bank = lerpf(bank, turn_in * 0.62, dt * 4.5)
+	# 3. Touch / Mouse steering impulse (decays smoothly after tap)
+	if _pointer_active:
+		_pointer_hold = 1.0
+	else:
+		_pointer_hold = maxf(0.0, _pointer_hold - dt * 1.4)
+	turn_in += _pointer_steer.x * _pointer_hold
+	pitch_in += _pointer_steer.y * _pointer_hold
 
-	var target_speed := 24.0 if flapping else 17.5
-	target_speed -= pitch * 6.0  # diving accelerates, climbing slows gently
-	boost = maxf(0.0, boost - dt * 12.0)
-	speed = lerpf(speed, target_speed + boost, dt * 2.5)
+	var gp_flap := Input.get_connected_joypads().size() > 0 and (
+		Input.is_joy_button_pressed(0, JOY_BUTTON_A)
+		or Input.is_joy_button_pressed(0, JOY_BUTTON_RIGHT_SHOULDER)
+	)
+	_touch_flap_timer = maxf(0.0, _touch_flap_timer - dt)
+	var flapping := Input.is_key_pressed(KEY_SPACE) or gp_flap or _touch_flap_timer > 0.0 or _touches.size() >= 2
+
+	return {
+		"turn": clampf(turn_in, -1.25, 1.25),
+		"pitch": clampf(pitch_in, -1.0, 1.0),
+		"flap": flapping,
+	}
+
+
+func _step_flight(dt: float) -> void:
+	var inp := _read_inputs(dt)
+	var turn_in: float = inp["turn"]
+	var pitch_in: float = inp["pitch"]
+	var flapping: bool = inp["flap"]
+
+	# Continuous meditative wingbeat by default; strong surge on Space / Gamepad A / Double-tap
+	bird.set_gliding(false)
+	bird.flap_speed = 5.4 if flapping else 2.6
+
+	yaw += turn_in * 1.45 * dt
+	pitch = clampf(lerpf(pitch, pitch_in * 0.62, dt * 3.4), -0.7, 0.7)
+	bank = lerpf(bank, turn_in * 0.68, dt * 4.5)
+
+	var target_speed := 26.0 if flapping else 18.0
+	target_speed -= pitch * 6.5
+	boost = maxf(0.0, boost - dt * 9.0)
+	speed = lerpf(speed, target_speed + boost, dt * 3.0)
+
+	# Noticeable vertical lift impulse when flapping
+	var target_vert := 6.8 if flapping else -0.45
+	vert_vel = lerpf(vert_vel, target_vert, dt * (5.0 if flapping else 2.2))
 
 	var forward := Vector3(-sin(yaw) * cos(pitch), sin(pitch), -cos(yaw) * cos(pitch)).normalized()
-	var lift := 3.2 * dt if flapping else -0.6 * dt
-	bird.position += forward * speed * dt + Vector3(0.0, lift, 0.0)
+	bird.position += forward * speed * dt + Vector3(0.0, vert_vel * dt, 0.0)
 	bird.position.y = maxf(bird.position.y, -2.5)
 
 	bird.rotation = Vector3(pitch, yaw, bank)
-	bird.wake_intensity = clampf(speed / 20.0, 0.6, 1.5)
+	bird.wake_intensity = clampf((speed + (6.0 if flapping else 0.0)) / 18.0, 0.7, 1.9)
 
-	# Keep ocean centered beneath the bird for endless flight
 	ocean.position.x = bird.position.x
 	ocean.position.z = bird.position.z
+	dust_mat.set_shader_parameter("u_center", bird.position)
 
-	# Smooth spring camera behind the bird
 	var cam_offset := Vector3(sin(yaw) * 11.5, 3.2 - pitch * 2.5, cos(yaw) * 11.5)
 	var target_cam := bird.position + cam_offset
-	camera.position = camera.position.lerp(target_cam, clampf(dt * 5.0, 0.0, 1.0)) if sim_time > 0.05 else target_cam
+	camera.position = camera.position.lerp(target_cam, clampf(dt * 5.2, 0.0, 1.0)) if sim_time > 0.05 else target_cam
 	camera.look_at(bird.position + forward * 6.0 + Vector3(0.0, 0.6, 0.0), Vector3.UP)
-	camera.fov = lerpf(camera.fov, 60.0 + (speed - 17.0) * 0.65, dt * 3.0)
+	camera.fov = lerpf(camera.fov, 60.0 + (speed - 17.5) * 0.75 + (4.0 if flapping else 0.0), dt * 3.2)
 
-	# Keep bokeh focus locked on the bird
 	if bird.material != null:
 		bird.material.set_shader_parameter("focus", camera.position.distance_to(bird.position))
 
@@ -246,14 +336,13 @@ func _step_rings() -> void:
 	for r in rings:
 		var node: MeshInstance3D = r["node"]
 		var d := bird.position.distance_to(node.position)
-		if not r["passed"] and d < 6.2:
+		if not r["passed"] and d < 6.4:
 			r["passed"] = true
 			rings_passed += 1
-			boost = 11.0
+			boost = 12.0
 			node.material_override = ring_mat_passed
 			_play_chime(CHIME_FREQS[rings_passed % CHIME_FREQS.size()])
 		elif node.position.z - bird.position.z > 40.0:
-			# Recycle ring far ahead along the endless path
 			var max_idx := 0
 			for other in rings:
 				max_idx = maxi(max_idx, int(other["index"]))
@@ -273,6 +362,9 @@ func _step_audio_visuals(_dt: float) -> void:
 	ocean_mat.set_shader_parameter("u_time", sim_time)
 	ocean_mat.set_shader_parameter("u_swell", low_env)
 	sky_mat.set_shader_parameter("u_pulse", kick_p)
+	dust_mat.set_shader_parameter("u_time", sim_time)
+	post_mat.set_shader_parameter("u_time", sim_time)
+	post_mat.set_shader_parameter("u_boost", clampf(boost / 12.0, 0.0, 1.0))
 	ring_mat_active.set_shader_parameter("u_time", sim_time)
 	ring_mat_passed.set_shader_parameter("u_time", sim_time)
 
@@ -300,18 +392,56 @@ func _update_hud() -> void:
 	hud_label.visible = hud_visible
 	if not hud_visible:
 		return
-	var mode := "FLAP" if Input.is_key_pressed(KEY_SPACE) else "GLIDE"
-	hud_label.text = "MOTE FLIGHT  ·  Rings: %d  ·  %s (%.0f m/s)\n[WASD/Arrows] Steer  ·  [Space] Flap  ·  [H] HUD  ·  [R] Reset" % [rings_passed, mode, speed]
+	var mode := "SURGE" if (Input.is_key_pressed(KEY_SPACE) or _touch_flap_timer > 0.0) else "CRUISE"
+	hud_label.text = "MOTE FLIGHT  ·  Rings: %d  ·  %s (%.0f m/s)\n[WASD/Stick/Tap] Steer  ·  [Space/A/Double-Tap] Updraft  ·  [H] HUD  ·  [R] Reset" % [rings_passed, mode, speed]
+
+
+func _set_pointer_steer(pos: Vector2) -> void:
+	var vp := get_viewport().get_visible_rect().size
+	if vp.x <= 1.0 or vp.y <= 1.0:
+		return
+	var nx := (pos.x / vp.x) * 2.0 - 1.0
+	var ny := (pos.y / vp.y) * 2.0 - 1.0
+	_pointer_steer = Vector2(-nx * 1.35, -ny * 1.15)
 
 
 func _unhandled_input(event: InputEvent) -> void:
-	if event is InputEventKey and event.pressed and not event.echo:
+	if event is InputEventScreenTouch:
+		var st := event as InputEventScreenTouch
+		if st.pressed:
+			_touches[st.index] = st.position
+			_pointer_active = true
+			_set_pointer_steer(st.position)
+			if sim_time - _last_tap_time < 0.32:
+				_touch_flap_timer = 0.55
+			_last_tap_time = sim_time
+		else:
+			_touches.erase(st.index)
+			_pointer_active = _touches.size() > 0
+	elif event is InputEventScreenDrag:
+		var sd := event as InputEventScreenDrag
+		_touches[sd.index] = sd.position
+		_pointer_active = true
+		_set_pointer_steer(sd.position)
+	elif event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT:
+		var mb := event as InputEventMouseButton
+		if mb.pressed:
+			_pointer_active = true
+			_set_pointer_steer(mb.position)
+			if sim_time - _last_tap_time < 0.32:
+				_touch_flap_timer = 0.55
+			_last_tap_time = sim_time
+		else:
+			_pointer_active = false
+	elif event is InputEventMouseMotion and _pointer_active:
+		_set_pointer_steer((event as InputEventMouseMotion).position)
+	elif event is InputEventKey and event.pressed and not event.echo:
 		match event.keycode:
 			KEY_H:
 				hud_visible = not hud_visible
 			KEY_R:
 				bird.position = Vector3(0.0, 10.0, 0.0)
-				yaw = 0.0; pitch = 0.0; bank = 0.0; speed = 18.0; boost = 0.0
+				yaw = 0.0; pitch = 0.0; bank = 0.0; speed = 18.0; vert_vel = 0.0; boost = 0.0
 			KEY_ESCAPE:
 				get_tree().quit()
 
@@ -342,6 +472,7 @@ func _run_shots() -> void:
 		bird.rotation = Vector3(0.05 * sin(t), -0.15 * cos(t * 0.5), 0.25 * sin(t * 0.7))
 		ocean.position.x = bird.position.x
 		ocean.position.z = bird.position.z
+		dust_mat.set_shader_parameter("u_center", bird.position)
 		camera.position = bird.position + Vector3(0.0, 3.2, 11.5)
 		camera.look_at(bird.position + Vector3(0.0, 0.5, -5.0), Vector3.UP)
 		if bird.material != null:
